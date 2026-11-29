@@ -67,18 +67,20 @@ kill_process()
 kill_by_name()
 {
         name="$1"
-        pidof "$name" &> /dev/null || return 0
+        pids="$(pidof "$name" 2>/dev/null)"
+        [ -n "$pids" ] || return 0
 
-        killall "$name" &> /dev/null
+        kill $pids >/dev/null 2>&1
 
         limit=5
         while [ "$limit" -gt 0 ]; do
                 sleep 0.2
-                pidof "$name" &> /dev/null || return 0
+                pids="$(pidof "$name" 2>/dev/null)"
+                [ -n "$pids" ] || return 0
                 limit=$((limit - 1))
         done
 
-        killall -9 "$name" &> /dev/null
+        kill -9 $pids >/dev/null 2>&1
 }
 
 export PCSCLITE_NO_POLKIT=1
@@ -94,9 +96,9 @@ if ! [ -f "$RUN_DIR/pcscd.pid" ] || ! kill -0 $(cat "$RUN_DIR/pcscd.pid") 2>/dev
         {
              if pcscd --help | grep -q -- '^  --disable-polkit'
              then
-                       pcscd --disable-polkit --foreground &
+                       pcscd --disable-polkit --foreground >/dev/null 2>&1 &
              else
-                       pcscd --foreground &
+                       pcscd --foreground >/dev/null 2>&1 &
              fi
              echo $! > "$RUN_DIR/pcscd.pid"
         } >&2
@@ -142,7 +144,7 @@ is_pinpad_reader()
         then
             # Check interface .0 of USB device
             # $dev_dir/*:*.0/
-            IF_DIR=$(ls -d "$dev_dir/"*:*.0 2>/dev/null | head -n 1)
+            IF_DIR=$(ls -d "$dev_dir/"*:*.0 2>/dev/null | sed -n '1p')
 
             if [ -n "$IF_DIR" ] && [ -f "$IF_DIR/bInterfaceClass" ]; then
                 I_CLASS=$(cat "$IF_DIR/bInterfaceClass" | tr -d 'x0')
@@ -166,20 +168,20 @@ decrypt_gpg()
         export GNUPGHOME="$(dirname "$1")"
 
         if ! [ -f "$RUN_DIR/gpg-agent.pid" ] || ! kill -0 $(cat "$RUN_DIR/gpg-agent.pid") 2>/dev/null; then
-                gpg-agent --daemon --homedir "$GNUPGHOME" --pid-file "$RUN_DIR/gpg-agent.pid" &> /dev/null
+                gpg-agent --daemon --homedir "$GNUPGHOME" --pid-file "$RUN_DIR/gpg-agent.pid" >/dev/null 2>&1
         fi
 
         restart_counter=1
         failed=
 
-        while [ "$restart_counter" -le 6 ] && ! gpg -q --no-tty --homedir "$GNUPGHOME" --card-status &> /dev/null
+        while [ "$restart_counter" -le 6 ] && ! gpg -q --no-tty --homedir "$GNUPGHOME" --card-status >/dev/null 2>&1
         do
                 counter=1
-                while [ "$counter" -le 20 ] && ! gpg -q --no-tty  --homedir "$GNUPGHOME" --card-status &> /dev/null
+                while [ "$counter" -le 20 ] && ! gpg -q --no-tty  --homedir "$GNUPGHOME" --card-status >/dev/null 2>&1
                 do
                         show_message "Smartcard not up yet, waiting ..." >&2
                         sleep .5
-                        if gpg --homedir "$GNUPGHOME" --card-status &> /dev/null
+                        if gpg --homedir "$GNUPGHOME" --card-status >/dev/null 2>&1
                         then
                                 break 2
                         fi
@@ -198,7 +200,7 @@ decrypt_gpg()
 
                 kill_by_name gpg-agent
                 kill_by_name gpg
-                gpg-agent --daemon --homedir "$GNUPGHOME" --pid-file "$RUN_DIR/gpg-agent.pid" &> /dev/null
+                gpg-agent --daemon --homedir "$GNUPGHOME" --pid-file "$RUN_DIR/gpg-agent.pid" >/dev/null 2>&1
                 restart_counter=$((restart_counter + 1))
         done
 
@@ -208,7 +210,7 @@ decrypt_gpg()
                 sleep 5
         fi
 
-        KEY_ID="$(gpg --homedir "$GNUPGHOME" --with-colons --card-status | awk -F: '$1 == "fpr" { print $2 }' | head -n 1)"
+        KEY_ID="$(gpg --homedir "$GNUPGHOME" --with-colons --card-status | awk -F: '$1 == "fpr" { print $2; exit }')"
 
         if is_pinpad_reader
         then
