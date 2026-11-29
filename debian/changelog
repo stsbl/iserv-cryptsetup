@@ -7,7 +7,7 @@ stsbl-iserv-cryptsetup (26.11.29.1) stable; urgency=medium
     (avoiding &> bashism, head, and killall) and expanded integration tests
     across all initramfs shell variants
 
- -- Felix Jacobi <Felix@jacobi-hamburg.net>  Sun, 29 Nov 2026 16:21:02 +0100
+ -- Felix Jacobi <Felix@jacobi-hamburg.net>  Sun, 29 Nov 2026 16:22:22 +0100
 
 stsbl-iserv-cryptsetup (26.05.19.1) unstable; urgency=medium
 
