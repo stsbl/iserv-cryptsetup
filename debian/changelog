@@ -1,3 +1,10 @@
+stsbl-iserv-cryptsetup (26.11.29.1) UNRELEASED; urgency=medium
+
+  * Kill gpg-agent and pcscd on bottom using PID files, restart daemons
+    on decryption failure, and added Busybox-compatible integration tests
+
+ -- Felix Jacobi <Felix@jacobi-hamburg.net>  Sun, 29 Nov 2026 12:34:00 +0100
+
 stsbl-iserv-cryptsetup (26.05.19.1) unstable; urgency=medium
 
   * Fixed base package upgrade path
