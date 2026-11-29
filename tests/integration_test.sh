@@ -1,51 +1,80 @@
 #!/bin/sh
-# Integration tests for decrypt_gnupg_sc and local-bottom script using Busybox
+# Integration tests for decrypt_gnupg_sc and local-bottom script across
+# all Busybox and known initramfs SHELL variants:
+# - Default Debian busybox (/usr/bin/busybox sh)
+# - dash (/bin/dash)
+# - klibc sh (/usr/lib/klibc/bin/sh, used by initramfs-tools when BUSYBOX=n)
+# - Ubuntu busybox-initramfs (/usr/lib/initramfs-tools/bin/busybox sh, locally or via Docker)
 
-# Find shell to run with
-RUN_SHELL="sh"
-if command -v busybox >/dev/null; then
-        RUN_SHELL="busybox sh"
-fi
-echo "Running integration tests with: $RUN_SHELL"
+set -e
 
-# Helper for test failures
 fail() {
         echo "FAIL: $1" >&2
         exit 1
 }
 
-# Path constants
-ROOT_DIR="/home/felix.jacobi/git/stsbl/stsbl-iserv-cryptsetup"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+ROOT_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 DECRYPT_SCRIPT="$ROOT_DIR/system-root/lib/cryptsetup/scripts/decrypt_gnupg_sc"
 BOTTOM_SCRIPT="$ROOT_DIR/usr/share/initramfs-tools/scripts/local-bottom/cryptgnupg_sc"
 
-# Create sandbox
-SANDBOX="$(mktemp -d)"
-MOCK_BIN="$SANDBOX/bin"
-mkdir -p "$MOCK_BIN"
-mkdir -p "$SANDBOX/run"
+run_suite_with_shell() {
+        SUITE_NAME="$1"
+        RUN_SHELL="$2"
+        STRICT_APPLETS_BIN="${3:-}"
 
-cleanup() {
-        # Kill any processes still running in the background of our sandbox
-        pids=$(pgrep -f "$SANDBOX" 2>/dev/null)
-        if [ -n "$pids" ]; then
-                kill -9 $pids 2>/dev/null
+        echo "=================================================="
+        echo "Running integration tests with [$SUITE_NAME]: $RUN_SHELL"
+        echo "=================================================="
+
+        SANDBOX="$(mktemp -d)"
+        MOCK_BIN="$SANDBOX/bin"
+        mkdir -p "$MOCK_BIN"
+        mkdir -p "$SANDBOX/run"
+
+        cleanup_sandbox() {
+                pids=$(pgrep -f "$SANDBOX" 2>/dev/null || true)
+                if [ -n "$pids" ]; then
+                        kill -9 $pids 2>/dev/null || true
+                fi
+                rm -rf "$SANDBOX"
+        }
+
+        if [ -n "$STRICT_APPLETS_BIN" ]; then
+                # Populate PATH exclusively with applets compiled into STRICT_APPLETS_BIN
+                # (e.g. Ubuntu busybox-initramfs which lacks head and killall)
+                for applet in $("$STRICT_APPLETS_BIN" --list); do
+                        ln -sf "$STRICT_APPLETS_BIN" "$MOCK_BIN/$applet"
+                done
+                TEST_PATH="$MOCK_BIN"
+                MOCK_SH="$STRICT_APPLETS_BIN sh"
+        else
+                TEST_PATH="$MOCK_BIN:$PATH"
+                MOCK_SH="/bin/sh"
         fi
-        rm -rf "$SANDBOX"
-}
-trap cleanup EXIT INT TERM
 
-# Build mocks
-# Mock gpg
-cat <<EOF > "$MOCK_BIN/gpg"
-#!/bin/sh
+        # Mock sleep to keep tests fast while still keeping background daemons alive
+        REAL_SLEEP="$(command -v sleep)"
+        rm -f "$MOCK_BIN/sleep" "$MOCK_BIN/gpg" "$MOCK_BIN/pcscd" "$MOCK_BIN/gpg-agent" "$MOCK_BIN/plymouth" "$MOCK_BIN/askpass"
+        cat <<EOF > "$MOCK_BIN/sleep"
+#!$MOCK_SH
+if [ "\$1" = "100" ]; then
+        exec "$REAL_SLEEP" 100
+fi
+exit 0
+EOF
+        chmod +x "$MOCK_BIN/sleep"
+
+        # Mock gpg
+        cat <<EOF > "$MOCK_BIN/gpg"
+#!$MOCK_SH
 case "\$*" in
         *--card-status*)
                 if [ -f "$SANDBOX/gpg_card_status_fail" ]; then
                         exit 1
                 fi
-                echo "Reader:Yubikey"
-                echo "fpr:1234567890ABCDEF"
+                echo "Reader:Yubikey:"
+                echo "fpr::1234567890ABCDEF:"
                 exit 0
                 ;;
         *--decrypt*|*-d*)
@@ -58,23 +87,22 @@ case "\$*" in
 esac
 exit 0
 EOF
-chmod +x "$MOCK_BIN/gpg"
+        chmod +x "$MOCK_BIN/gpg"
 
-# Mock pcscd
-cat <<EOF > "$MOCK_BIN/pcscd"
-#!/bin/sh
+        # Mock pcscd
+        cat <<EOF > "$MOCK_BIN/pcscd"
+#!$MOCK_SH
 if [ "\$1" = "--help" ]; then
         echo "  --disable-polkit"
         exit 0
 fi
-# Run in foreground so the parent gets the correct PID
-exec sleep 100
+exec "$REAL_SLEEP" 100
 EOF
-chmod +x "$MOCK_BIN/pcscd"
+        chmod +x "$MOCK_BIN/pcscd"
 
-# Mock gpg-agent
-cat <<EOF > "$MOCK_BIN/gpg-agent"
-#!/bin/sh
+        # Mock gpg-agent
+        cat <<EOF > "$MOCK_BIN/gpg-agent"
+#!$MOCK_SH
 pid_file=""
 while [ "\$#" -gt 0 ]; do
         case "\$1" in
@@ -89,88 +117,172 @@ while [ "\$#" -gt 0 ]; do
 done
 
 if [ -n "\$pid_file" ]; then
-        sleep 100 &
+        "$REAL_SLEEP" 100 &
         echo \$! > "\$pid_file"
 fi
 exit 0
 EOF
-chmod +x "$MOCK_BIN/gpg-agent"
+        chmod +x "$MOCK_BIN/gpg-agent"
 
-# Mock plymouth
-cat <<'EOF' > "$MOCK_BIN/plymouth"
-#!/bin/sh
+        # Mock plymouth
+        cat <<EOF > "$MOCK_BIN/plymouth"
+#!$MOCK_SH
 exit 0
 EOF
-chmod +x "$MOCK_BIN/plymouth"
+        chmod +x "$MOCK_BIN/plymouth"
 
-# Mock askpass
-cat <<'EOF' > "$MOCK_BIN/askpass"
-#!/bin/sh
+        # Mock askpass
+        cat <<EOF > "$MOCK_BIN/askpass"
+#!$MOCK_SH
 echo "mock_pin"
 EOF
-chmod +x "$MOCK_BIN/askpass"
+        chmod +x "$MOCK_BIN/askpass"
 
-# Export test environments
-export PATH="$MOCK_BIN:$PATH"
-export CRYPTSETUP_RUN_DIR="$SANDBOX/run"
-export CRYPTSETUP_ASKPASS="$MOCK_BIN/askpass"
-export GNUPGHOME="$SANDBOX/gnupg"
-mkdir -p "$GNUPGHOME"
+        export CRYPTSETUP_RUN_DIR="$SANDBOX/run"
+        export CRYPTSETUP_ASKPASS="$MOCK_BIN/askpass"
+        export GNUPGHOME="$SANDBOX/gnupg"
+        mkdir -p "$GNUPGHOME"
 
-# -----------------
-# Test 1: Successful decryption preserves daemons (deferred to local-bottom)
-# -----------------
-echo "Running Test 1: Successful decryption preserves daemons..."
+        # -----------------
+        # Test 1: Successful decryption preserves daemons (deferred to local-bottom)
+        # -----------------
+        echo "[$SUITE_NAME] Test 1: Successful decryption preserves daemons..."
+        OUT="$(PATH="$TEST_PATH" $RUN_SHELL "$DECRYPT_SCRIPT" "$SANDBOX/key.gpg")" || {
+                cleanup_sandbox
+                fail "[$SUITE_NAME] decryption script failed"
+        }
+        [ "$OUT" = "decrypted_key_data" ] || {
+                cleanup_sandbox
+                fail "[$SUITE_NAME] unexpected decrypted output: $OUT"
+        }
 
-# Run the decrypt script
-$RUN_SHELL "$DECRYPT_SCRIPT" "$SANDBOX/key.gpg" || fail "decryption script failed"
+        [ -f "$SANDBOX/run/pcscd.pid" ] || { cleanup_sandbox; fail "[$SUITE_NAME] pcscd.pid was not created"; }
+        [ -f "$SANDBOX/run/gpg-agent.pid" ] || { cleanup_sandbox; fail "[$SUITE_NAME] gpg-agent.pid was not created"; }
 
-# Check that PID files were written and processes are running
-[ -f "$SANDBOX/run/pcscd.pid" ] || fail "pcscd.pid was not created"
-[ -f "$SANDBOX/run/gpg-agent.pid" ] || fail "gpg-agent.pid was not created"
+        P_PID=$(cat "$SANDBOX/run/pcscd.pid")
+        A_PID=$(cat "$SANDBOX/run/gpg-agent.pid")
 
-P_PID=$(cat "$SANDBOX/run/pcscd.pid")
-A_PID=$(cat "$SANDBOX/run/gpg-agent.pid")
+        kill -0 "$P_PID" 2>/dev/null || { cleanup_sandbox; fail "[$SUITE_NAME] pcscd was not kept running"; }
+        kill -0 "$A_PID" 2>/dev/null || { cleanup_sandbox; fail "[$SUITE_NAME] gpg-agent was not kept running"; }
 
-kill -0 "$P_PID" 2>/dev/null || fail "pcscd was not kept running"
-kill -0 "$A_PID" 2>/dev/null || fail "gpg-agent was not kept running"
+        # -----------------
+        # Test 2: Local bottom script terminates the daemons
+        # -----------------
+        echo "[$SUITE_NAME] Test 2: Local bottom script termination..."
+        PATH="$TEST_PATH" $RUN_SHELL "$BOTTOM_SCRIPT" || {
+                cleanup_sandbox
+                fail "[$SUITE_NAME] local-bottom script failed"
+        }
 
-# -----------------
-# Test 2: Local bottom script terminates the daemons
-# -----------------
-echo "Running Test 2: Local bottom script termination..."
+        [ ! -f "$SANDBOX/run/pcscd.pid" ] || { cleanup_sandbox; fail "[$SUITE_NAME] pcscd.pid was not cleaned up"; }
+        [ ! -f "$SANDBOX/run/gpg-agent.pid" ] || { cleanup_sandbox; fail "[$SUITE_NAME] gpg-agent.pid was not cleaned up"; }
 
-# Run the bottom script
-$RUN_SHELL "$BOTTOM_SCRIPT" || fail "local-bottom script failed"
+        "$REAL_SLEEP" 0.2
+        if kill -0 "$P_PID" 2>/dev/null; then
+                cleanup_sandbox
+                fail "[$SUITE_NAME] pcscd process was not terminated"
+        fi
+        if kill -0 "$A_PID" 2>/dev/null; then
+                cleanup_sandbox
+                fail "[$SUITE_NAME] gpg-agent process was not terminated"
+        fi
 
-# Verify they are terminated and PID files removed
-[ ! -f "$SANDBOX/run/pcscd.pid" ] || fail "pcscd.pid was not cleaned up"
-[ ! -f "$SANDBOX/run/gpg-agent.pid" ] || fail "gpg-agent.pid was not cleaned up"
+        # -----------------
+        # Test 3: Decryption failure terminates daemons immediately
+        # -----------------
+        echo "[$SUITE_NAME] Test 3: Decryption failure terminates daemons immediately..."
+        touch "$SANDBOX/gpg_decrypt_fail"
 
-# Give a tiny sleep for process teardown
-sleep 0.5
-kill -0 "$P_PID" 2>/dev/null && fail "pcscd process was not terminated"
-kill -0 "$A_PID" 2>/dev/null && fail "gpg-agent process was not terminated"
+        if PATH="$TEST_PATH" $RUN_SHELL "$DECRYPT_SCRIPT" "$SANDBOX/key.gpg" 2>/dev/null; then
+                cleanup_sandbox
+                fail "[$SUITE_NAME] decryption script unexpectedly succeeded on failure test"
+        fi
 
-# -----------------
-# Test 3: Decryption failure terminates daemons immediately
-# -----------------
-echo "Running Test 3: Decryption failure terminates daemons immediately..."
+        [ ! -f "$SANDBOX/run/pcscd.pid" ] || { cleanup_sandbox; fail "[$SUITE_NAME] pcscd.pid was not cleaned up on failure"; }
+        [ ! -f "$SANDBOX/run/gpg-agent.pid" ] || { cleanup_sandbox; fail "[$SUITE_NAME] gpg-agent.pid was not cleaned up on failure"; }
 
-# Force GPG decrypt failure
-touch "$SANDBOX/gpg_decrypt_fail"
+        rm -f "$SANDBOX/gpg_decrypt_fail"
+        cleanup_sandbox
+        echo "[$SUITE_NAME] Passed!"
+}
 
-# Run decrypt script - it should exit with non-zero
-if $RUN_SHELL "$DECRYPT_SCRIPT" "$SANDBOX/key.gpg" 2>/dev/null; then
-        fail "decryption script unexpectedly succeeded on failure test"
+run_ubuntu_docker_tests() {
+        DOCKER_CMD=""
+        if docker info >/dev/null 2>&1; then
+                DOCKER_CMD="docker"
+        elif command -v sg >/dev/null 2>&1 && sg docker -c "docker info" >/dev/null 2>&1; then
+                DOCKER_CMD="sg docker -c"
+        else
+                return 1
+        fi
+
+        echo "=================================================="
+        echo "Running Ubuntu busybox-initramfs & dash tests in Docker (ubuntu:24.04)..."
+        echo "=================================================="
+
+        INNER_CMD='set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq busybox-initramfs busybox-static dash klibc-utils procps >/dev/null
+/workspace/tests/integration_test.sh --local-only'
+
+        if [ "$DOCKER_CMD" = "docker" ]; then
+                docker run --rm -v "$ROOT_DIR:/workspace:ro" ubuntu:24.04 /bin/sh -c "$INNER_CMD"
+        else
+                sg docker -c "docker run --rm -v '$ROOT_DIR:/workspace:ro' ubuntu:24.04 /bin/sh -c '$INNER_CMD'"
+        fi
+}
+
+LOCAL_ONLY=0
+if [ "${1:-}" = "--local-only" ]; then
+        LOCAL_ONLY=1
 fi
 
-# Verify everything was cleaned up immediately
-[ ! -f "$SANDBOX/run/pcscd.pid" ] || fail "pcscd.pid was not cleaned up on failure"
-[ ! -f "$SANDBOX/run/gpg-agent.pid" ] || fail "gpg-agent.pid was not cleaned up on failure"
+RAN_ANY=0
 
-# Remove force fail flag
-rm -f "$SANDBOX/gpg_decrypt_fail"
+# 1. Ubuntu busybox-initramfs (strictly restricted to its compiled-in applets!)
+if [ -x /usr/lib/initramfs-tools/bin/busybox ]; then
+        run_suite_with_shell "ubuntu-busybox-initramfs" "/usr/lib/initramfs-tools/bin/busybox sh" "/usr/lib/initramfs-tools/bin/busybox"
+        RAN_ANY=1
+fi
 
-echo "All tests passed successfully!"
+# 2. Default Debian / system busybox
+if [ -x /usr/bin/busybox ]; then
+        run_suite_with_shell "debian-busybox" "/usr/bin/busybox sh"
+        RAN_ANY=1
+elif command -v busybox >/dev/null 2>&1; then
+        run_suite_with_shell "busybox" "busybox sh"
+        RAN_ANY=1
+fi
+
+# 3. dash
+if [ -x /bin/dash ]; then
+        run_suite_with_shell "dash" "/bin/dash"
+        RAN_ANY=1
+elif command -v dash >/dev/null 2>&1; then
+        run_suite_with_shell "dash" "dash"
+        RAN_ANY=1
+fi
+
+# 4. klibc sh (used by initramfs-tools when BUSYBOX=n)
+if [ -x /usr/lib/klibc/bin/sh ]; then
+        run_suite_with_shell "klibc-sh" "/usr/lib/klibc/bin/sh"
+        RAN_ANY=1
+fi
+
+# 5. Fallback /bin/sh if nothing else matched
+if [ "$RAN_ANY" -eq 0 ]; then
+        run_suite_with_shell "sh" "/bin/sh"
+fi
+
+# 6. If Ubuntu busybox-initramfs is not installed locally and not running inside container, test it via Docker
+if [ "$LOCAL_ONLY" -eq 0 ] && [ ! -x /usr/lib/initramfs-tools/bin/busybox ]; then
+        if command -v docker >/dev/null 2>&1; then
+                run_ubuntu_docker_tests || fail "Ubuntu Docker integration test failed"
+        else
+                echo "SKIP: /usr/lib/initramfs-tools/bin/busybox and docker not found" >&2
+        fi
+fi
+
+echo "All shell variant integration tests passed successfully!"
 exit 0

@@ -36,18 +36,20 @@ kill_process()
 kill_by_name()
 {
         name="$1"
-        pidof "$name" &> /dev/null || return 0
+        pids="$(pidof "$name" 2>/dev/null)"
+        [ -n "$pids" ] || return 0
 
-        killall "$name" &> /dev/null
+        kill $pids >/dev/null 2>&1
 
         limit=5
         while [ "$limit" -gt 0 ]; do
                 sleep 0.2
-                pidof "$name" &> /dev/null || return 0
+                pids="$(pidof "$name" 2>/dev/null)"
+                [ -n "$pids" ] || return 0
                 limit=$((limit - 1))
         done
 
-        killall -9 "$name" &> /dev/null
+        kill -9 $pids >/dev/null 2>&1
 }
 
 if [ -f "$RUN_DIR/gpg-agent.pid" ]; then
