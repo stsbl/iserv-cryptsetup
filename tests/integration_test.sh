@@ -1,6 +1,6 @@
 #!/bin/sh
-# Integration tests for decrypt_gnupg_sc and local-bottom script across
-# all Busybox and known initramfs SHELL variants:
+# Integration tests for local-top, decrypt_gnupg_sc, local-bottom, and hook
+# across all Busybox and known initramfs SHELL variants:
 # - Default Debian busybox (/usr/bin/busybox sh)
 # - dash (/bin/dash)
 # - klibc sh (/usr/lib/klibc/bin/sh, used by initramfs-tools when BUSYBOX=n)
@@ -16,7 +16,9 @@ fail() {
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 DECRYPT_SCRIPT="$ROOT_DIR/system-root/lib/cryptsetup/scripts/decrypt_gnupg_sc"
+TOP_SCRIPT="$ROOT_DIR/usr/share/initramfs-tools/scripts/local-top/cryptgnupg_sc"
 BOTTOM_SCRIPT="$ROOT_DIR/usr/share/initramfs-tools/scripts/local-bottom/cryptgnupg_sc"
+HOOK_SCRIPT="$ROOT_DIR/usr/share/initramfs-tools/hooks/cryptgnupg_sc"
 
 run_suite_with_shell() {
         SUITE_NAME="$1"
@@ -89,14 +91,15 @@ exit 0
 EOF
         chmod +x "$MOCK_BIN/gpg"
 
-        # Mock pcscd
+        # Mock pcscd (records args so --disable-polkit can be verified; keeps argv via shell process)
         cat <<EOF > "$MOCK_BIN/pcscd"
 #!$MOCK_SH
 if [ "\$1" = "--help" ]; then
         echo "  --disable-polkit"
         exit 0
 fi
-exec "$REAL_SLEEP" 100
+printf '%s\n' "\$*" > "$SANDBOX/run/pcscd.args"
+"$REAL_SLEEP" 100
 EOF
         chmod +x "$MOCK_BIN/pcscd"
 
@@ -140,13 +143,38 @@ EOF
 
         export CRYPTSETUP_RUN_DIR="$SANDBOX/run"
         export CRYPTSETUP_ASKPASS="$MOCK_BIN/askpass"
+        export CRYPTSETUP_DECRYPT_SCRIPT="$DECRYPT_SCRIPT"
         export GNUPGHOME="$SANDBOX/gnupg"
         mkdir -p "$GNUPGHOME"
 
         # -----------------
-        # Test 1: Successful decryption preserves daemons (deferred to local-bottom)
+        # Test 0: local-top starts pcscd with --disable-polkit and replaces any non-polkit-disabled pcscd
         # -----------------
-        echo "[$SUITE_NAME] Test 1: Successful decryption preserves daemons..."
+        echo "[$SUITE_NAME] Test 0: local-top starts pcscd with --disable-polkit..."
+        PATH="$TEST_PATH" "$MOCK_BIN/pcscd" --foreground >/dev/null 2>&1 &
+        ROGUE_PID=$!
+        echo "$ROGUE_PID" > "$SANDBOX/run/pcscd.pid"
+        "$REAL_SLEEP" 0.1
+
+        PATH="$TEST_PATH" $RUN_SHELL "$TOP_SCRIPT" || {
+                cleanup_sandbox
+                fail "[$SUITE_NAME] local-top script failed"
+        }
+        "$REAL_SLEEP" 0.1
+
+        [ -f "$SANDBOX/run/pcscd.pid" ] || { cleanup_sandbox; fail "[$SUITE_NAME] local-top did not create pcscd.pid"; }
+        TOP_P_PID=$(cat "$SANDBOX/run/pcscd.pid")
+        [ "$TOP_P_PID" != "$ROGUE_PID" ] || { cleanup_sandbox; fail "[$SUITE_NAME] local-top kept pcscd running without --disable-polkit"; }
+        kill -0 "$TOP_P_PID" 2>/dev/null || { cleanup_sandbox; fail "[$SUITE_NAME] local-top pcscd is not running"; }
+        case "$(cat "$SANDBOX/run/pcscd.args" 2>/dev/null)" in
+                *--disable-polkit*) ;;
+                *) cleanup_sandbox; fail "[$SUITE_NAME] pcscd was not started with --disable-polkit" ;;
+        esac
+
+        # -----------------
+        # Test 1: Successful decryption reuses local-top pcscd and preserves daemons (deferred to local-bottom)
+        # -----------------
+        echo "[$SUITE_NAME] Test 1: Successful decryption reuses local-top pcscd and preserves daemons..."
         OUT="$(PATH="$TEST_PATH" $RUN_SHELL "$DECRYPT_SCRIPT" "$SANDBOX/key.gpg")" || {
                 cleanup_sandbox
                 fail "[$SUITE_NAME] decryption script failed"
@@ -162,6 +190,7 @@ EOF
         P_PID=$(cat "$SANDBOX/run/pcscd.pid")
         A_PID=$(cat "$SANDBOX/run/gpg-agent.pid")
 
+        [ "$P_PID" = "$TOP_P_PID" ] || { cleanup_sandbox; fail "[$SUITE_NAME] decrypt_gnupg_sc restarted already valid local-top pcscd"; }
         kill -0 "$P_PID" 2>/dev/null || { cleanup_sandbox; fail "[$SUITE_NAME] pcscd was not kept running"; }
         kill -0 "$A_PID" 2>/dev/null || { cleanup_sandbox; fail "[$SUITE_NAME] gpg-agent was not kept running"; }
 
@@ -206,6 +235,45 @@ EOF
         echo "[$SUITE_NAME] Passed!"
 }
 
+run_hook_disable_cryptopensc_test() {
+        echo "=================================================="
+        echo "Running hook cryptopensc disablement test..."
+        echo "=================================================="
+        HOOK_SANDBOX="$(mktemp -d)"
+        mkdir -p "$HOOK_SANDBOX/destdir/lib/cryptsetup/scripts" \
+                 "$HOOK_SANDBOX/destdir/scripts/local-top" \
+                 "$HOOK_SANDBOX/destdir/scripts/local-bottom" \
+                 "$HOOK_SANDBOX/destdir/conf/conf.d" \
+                 "$HOOK_SANDBOX/usr/share/initramfs-tools"
+
+        cat <<'MOCK_HF' > "$HOOK_SANDBOX/usr/share/initramfs-tools/hook-functions"
+copy_exec() { :; }
+MOCK_HF
+
+        touch "$HOOK_SANDBOX/destdir/lib/cryptsetup/scripts/decrypt_gnupg_sc"
+        chmod +x "$HOOK_SANDBOX/destdir/lib/cryptsetup/scripts/decrypt_gnupg_sc"
+        touch "$HOOK_SANDBOX/destdir/scripts/local-top/cryptopensc"
+        touch "$HOOK_SANDBOX/destdir/scripts/local-bottom/cryptopensc"
+        echo "target=md1_crypt,source=UUID=0000,key=none" > "$HOOK_SANDBOX/destdir/conf/conf.d/cryptroot"
+
+        # Run a patched view of the hook using the mock hook-functions in the sandbox
+        sed "s|/usr/share/initramfs-tools/hook-functions|$HOOK_SANDBOX/usr/share/initramfs-tools/hook-functions|" "$HOOK_SCRIPT" > "$HOOK_SANDBOX/hook_under_test"
+        chmod +x "$HOOK_SANDBOX/hook_under_test"
+
+        DESTDIR="$HOOK_SANDBOX/destdir" /bin/sh "$HOOK_SANDBOX/hook_under_test" || {
+                rm -rf "$HOOK_SANDBOX"
+                fail "cryptgnupg_sc hook execution failed"
+        }
+
+        if [ -e "$HOOK_SANDBOX/destdir/scripts/local-top/cryptopensc" ] || [ -e "$HOOK_SANDBOX/destdir/scripts/local-bottom/cryptopensc" ]; then
+                rm -rf "$HOOK_SANDBOX"
+                fail "cryptgnupg_sc hook did not remove Debian cryptopensc boot scripts"
+        fi
+
+        rm -rf "$HOOK_SANDBOX"
+        echo "[hook-disable-cryptopensc] Passed!"
+}
+
 run_ubuntu_docker_tests() {
         DOCKER_CMD=""
         if docker info >/dev/null 2>&1; then
@@ -237,6 +305,8 @@ LOCAL_ONLY=0
 if [ "${1:-}" = "--local-only" ]; then
         LOCAL_ONLY=1
 fi
+
+run_hook_disable_cryptopensc_test
 
 RAN_ANY=0
 

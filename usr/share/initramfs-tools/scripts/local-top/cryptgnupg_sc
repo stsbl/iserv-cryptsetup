@@ -1,0 +1,74 @@
+#!/bin/sh
+
+PREREQ=""
+RUN_DIR="${CRYPTSETUP_RUN_DIR:-/run}"
+DECRYPT_SCRIPT="${CRYPTSETUP_DECRYPT_SCRIPT:-/lib/cryptsetup/scripts/decrypt_gnupg_sc}"
+
+prereqs()
+{
+        echo "$PREREQ"
+}
+
+case $1 in
+prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+if [ ! -x "$DECRYPT_SCRIPT" ] || ! command -v pcscd >/dev/null 2>&1; then
+        exit 0
+fi
+
+kill_by_name()
+{
+        name="$1"
+        pids="$(pidof "$name" 2>/dev/null)"
+        [ -n "$pids" ] || return 0
+
+        kill $pids >/dev/null 2>&1
+
+        limit=5
+        while [ "$limit" -gt 0 ]; do
+                sleep 0.2
+                pids="$(pidof "$name" 2>/dev/null)"
+                [ -n "$pids" ] || return 0
+                limit=$((limit - 1))
+        done
+
+        kill -9 $pids >/dev/null 2>&1
+}
+
+pcscd_needs_restart()
+{
+        if ! [ -f "$RUN_DIR/pcscd.pid" ]; then
+                return 0
+        fi
+        pid="$(cat "$RUN_DIR/pcscd.pid" 2>/dev/null)"
+        if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+                return 0
+        fi
+        if pcscd --help 2>&1 | grep -q -- '^  --disable-polkit'; then
+                if [ -r "/proc/$pid/cmdline" ] && ! tr '\0' '\n' < "/proc/$pid/cmdline" | grep -Fxq -- '--disable-polkit'; then
+                        return 0
+                fi
+        fi
+        return 1
+}
+
+export PCSCLITE_NO_POLKIT=1
+
+if pcscd_needs_restart; then
+        kill_by_name pcscd
+        rm -rf "$RUN_DIR/pcscd"
+        mkdir -p -m0755 "$RUN_DIR/pcscd"
+
+        if pcscd --help 2>&1 | grep -q -- '^  --disable-polkit'; then
+                pcscd --disable-polkit --foreground >/dev/null 2>&1 &
+        else
+                pcscd --foreground >/dev/null 2>&1 &
+        fi
+        echo $! > "$RUN_DIR/pcscd.pid"
+fi
+
+exit 0

@@ -45,6 +45,11 @@ if [ ! -x ${DESTDIR}/lib/cryptsetup/scripts/decrypt_gnupg_sc ] ; then
     exit 0
 fi
 
+# Disable Debian's cryptopensc boot scripts using initramfs-tools board means
+# so local-top/cryptopensc does not start pcscd without --disable-polkit.
+rm -f "${DESTDIR}/scripts/local-top/cryptopensc" \
+      "${DESTDIR}/scripts/local-bottom/cryptopensc"
+
 # Install cryptroot key files into initramfs
 keys=$(sed 's/^\(.*,\|\)key=//; s/,.*//' ${DESTDIR}/conf/conf.d/cryptroot)
 
