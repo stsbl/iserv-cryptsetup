@@ -57,7 +57,7 @@ run_suite_with_shell() {
 
         # Mock sleep to keep tests fast while still keeping background daemons alive
         REAL_SLEEP="$(command -v sleep)"
-        rm -f "$MOCK_BIN/sleep" "$MOCK_BIN/gpg" "$MOCK_BIN/pcscd" "$MOCK_BIN/gpg-agent" "$MOCK_BIN/plymouth" "$MOCK_BIN/askpass"
+        rm -f "$MOCK_BIN/sleep" "$MOCK_BIN/gpg" "$MOCK_BIN/gpg-connect-agent" "$MOCK_BIN/pcscd" "$MOCK_BIN/gpg-agent" "$MOCK_BIN/plymouth" "$MOCK_BIN/askpass"
         cat <<EOF > "$MOCK_BIN/sleep"
 #!$MOCK_SH
 if [ "\$1" = "100" ]; then
@@ -70,18 +70,37 @@ EOF
         # Mock gpg
         cat <<EOF > "$MOCK_BIN/gpg"
 #!$MOCK_SH
+printf '%s\n' "\$*" > "$SANDBOX/run/gpg.last_args"
 case "\$*" in
+        *--list-only*)
+                if [ -f "$SANDBOX/multicard_mode" ]; then
+                        echo "[GNUPG:] ENC_TO 64D832B7D66CD7E9 1 0" >&2
+                else
+                        echo "[GNUPG:] ENC_TO 1234567890ABCDEF 1 0" >&2
+                fi
+                exit 0
+                ;;
         *--card-status*)
                 if [ -f "$SANDBOX/gpg_card_status_fail" ]; then
                         exit 1
                 fi
                 echo "Reader:Yubikey:"
-                echo "fpr::1234567890ABCDEF:"
+                echo "fpr:0000000000000000000000001111111122222222:0000000000000000000000001234567890ABCDEF:"
                 exit 0
                 ;;
         *--decrypt*|*-d*)
                 if [ -f "$SANDBOX/gpg_decrypt_fail" ]; then
                         exit 1
+                fi
+                if [ -f "$SANDBOX/multicard_mode" ]; then
+                        case "\$*" in
+                                *--try-secret-key\ B1A53B265AE53753CCDCED3064D832B7D66CD7E9!*)
+                                        ;;
+                                *)
+                                        echo "wrong key selected: \$*" >&2
+                                        exit 1
+                                        ;;
+                        esac
                 fi
                 echo "decrypted_key_data"
                 exit 0
@@ -90,6 +109,54 @@ esac
 exit 0
 EOF
         chmod +x "$MOCK_BIN/gpg"
+
+        # Mock gpg-connect-agent (simulates 2 inserted OpenPGP smartcards where card 1 is wrong and card 2 matches ENC_TO)
+        cat <<EOF > "$MOCK_BIN/gpg-connect-agent"
+#!$MOCK_SH
+if [ ! -f "$SANDBOX/multicard_mode" ]; then
+        exit 1
+fi
+case "\$*" in
+        *"SCD DEVINFO"*)
+                echo "S SERIALNO D2760001240103030005000070B30000"
+                echo "OK"
+                echo "S DEVINFO_START"
+                echo "S DEVICE zeitcontrol D2760001240103030005000070B30000 openpgp"
+                echo "S DEVICE zeitcontrol D276000124010303000500007DBD0000 openpgp"
+                echo "S DEVINFO_END"
+                echo "OK"
+                exit 0
+                ;;
+        *"SCD SWITCHCARD D2760001240103030005000070B30000"*"SCD LEARN --force"*)
+                echo "S READER Yubico YubiKey OTP+FIDO+CCID 01 00"
+                echo "S SERIALNO D2760001240103030005000070B30000"
+                echo "S KEY-FPR 1 AD28C7633EEB9ACEDCA3D5082351A3C9FD44B05F"
+                echo "S KEY-FPR 2 064AEF3D69AF0FDDD9065E6F743C0FE1E5897C03"
+                echo "OK"
+                exit 0
+                ;;
+        *"SCD SWITCHCARD D276000124010303000500007DBD0000"*"SCD LEARN --force"*)
+                echo "S READER Yubico YubiKey OTP+FIDO+CCID 00 00"
+                echo "S SERIALNO D276000124010303000500007DBD0000"
+                echo "S KEY-FPR 1 A65020F6C75A8072A05FE61296C0A5DAAC85F25E"
+                echo "S KEY-FPR 2 B1A53B265AE53753CCDCED3064D832B7D66CD7E9"
+                echo "OK"
+                exit 0
+                ;;
+        *"SCD SWITCHCARD D276000124010303000500007DBD0000"*"LEARN --force"*)
+                echo "7DBD" > "$SANDBOX/run/learned_card"
+                echo "OK"
+                exit 0
+                ;;
+        *"SCD SWITCHCARD D2760001240103030005000070B30000"*"LEARN --force"*)
+                echo "70B3" > "$SANDBOX/run/learned_card"
+                echo "OK"
+                exit 0
+                ;;
+esac
+exit 0
+EOF
+        chmod +x "$MOCK_BIN/gpg-connect-agent"
 
         # Mock pcscd (records args so --disable-polkit can be verified; keeps argv via shell process)
         cat <<EOF > "$MOCK_BIN/pcscd"
@@ -231,6 +298,26 @@ EOF
         [ ! -f "$SANDBOX/run/gpg-agent.pid" ] || { cleanup_sandbox; fail "[$SUITE_NAME] gpg-agent.pid was not cleaned up on failure"; }
 
         rm -f "$SANDBOX/gpg_decrypt_fail"
+
+        # -----------------
+        # Test 4: Multi-card selection skips non-matching card 1 and selects/learns matching card 2
+        # -----------------
+        echo "[$SUITE_NAME] Test 4: Multi-card selection picks card matching ENC_TO..."
+        touch "$SANDBOX/multicard_mode"
+        OUT="$(PATH="$TEST_PATH" $RUN_SHELL "$DECRYPT_SCRIPT" "$SANDBOX/key.gpg")" || {
+                cleanup_sandbox
+                fail "[$SUITE_NAME] multi-card decryption script failed"
+        }
+        [ "$OUT" = "decrypted_key_data" ] || {
+                cleanup_sandbox
+                fail "[$SUITE_NAME] unexpected multi-card decrypted output: $OUT"
+        }
+        [ "$(cat "$SANDBOX/run/learned_card" 2>/dev/null)" = "7DBD" ] || {
+                cleanup_sandbox
+                fail "[$SUITE_NAME] did not run agent LEARN --force on matching second card"
+        }
+        rm -f "$SANDBOX/multicard_mode"
+
         cleanup_sandbox
         echo "[$SUITE_NAME] Passed!"
 }

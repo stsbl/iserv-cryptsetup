@@ -126,9 +126,13 @@ fi
 
 is_pinpad_reader()
 {
-    # 1. Get display name of reader from GPG
+    # 1. Get display name of reader from matched smartcard (or fallback to GPG card-status)
     # Example: "SCM Microsystems Inc. SPR 532 [CCID Interface] (51271922202191) 00 00"
-    GPG_READER_FULL=$(gpg --homedir "$GNUPGHOME" --with-colons --card-status 2>/dev/null | awk -F: '$1 == "Reader" {print $2}')
+    if [ -n "$1" ]; then
+        GPG_READER_FULL="$1"
+    else
+        GPG_READER_FULL=$(gpg --homedir "$GNUPGHOME" --with-colons --card-status 2>/dev/null | awk -F: '$1 == "Reader" {print $2; exit}')
+    fi
 
     [ -z "$GPG_READER_FULL" ] && return 2
 
@@ -180,6 +184,109 @@ is_pinpad_reader()
     return 1 # NO, YubiKey (Composite) or other token without pinpad
 }
 
+get_target_enc_keyids()
+{
+        gpg --homedir "$GNUPGHOME" --status-fd 2 --batch --list-only -d "$1" 2>&1 | \
+                awk '$1 == "[GNUPG:]" && $2 == "ENC_TO" && $3 != "0000000000000000" { print toupper($3) }'
+}
+
+fpr_matches_targets()
+{
+        cand_fpr="$1"
+        target_ids="$2"
+        [ -n "$cand_fpr" ] || return 1
+        [ -z "$target_ids" ] && return 0
+
+        for target_id in $target_ids; do
+                case "$cand_fpr" in
+                        *"$target_id") return 0 ;;
+                esac
+        done
+        return 1
+}
+
+select_matching_smartcard()
+{
+        target_ids="$1"
+        SELECTED_KEY_ID=""
+        SELECTED_READER=""
+
+        if command -v gpg-connect-agent >/dev/null 2>&1; then
+                card_serials="$(gpg-connect-agent --homedir "$GNUPGHOME" "SCD SERIALNO --all" "SCD DEVINFO" /bye 2>/dev/null | \
+                        awk '
+                                $1 == "S" && $2 == "DEVICE" && $5 == "openpgp" { if (!seen[$4]++) print $4 }
+                                $1 == "S" && $2 == "SERIALNO" && $3 != "" { if (!seen[$3]++) print $3 }
+                        ')"
+
+                first_fpr=""
+                first_reader=""
+                first_serial=""
+
+                for serial in $card_serials; do
+                        scd_info="$(gpg-connect-agent --homedir "$GNUPGHOME" \
+                                "SCD SWITCHCARD $serial" \
+                                "SCD SWITCHAPP openpgp" \
+                                "SCD LEARN --force" /bye 2>/dev/null)" || continue
+
+                        enc_fpr="$(printf '%s\n' "$scd_info" | awk '$1 == "S" && $2 == "KEY-FPR" && $3 == "2" { print toupper($4); exit }')"
+                        if [ -z "$enc_fpr" ]; then
+                                enc_fpr="$(printf '%s\n' "$scd_info" | awk '$1 == "S" && $2 == "KEY-FPR" && $3 == "1" { print toupper($4); exit }')"
+                        fi
+                        reader_name="$(printf '%s\n' "$scd_info" | sed -n 's/^S READER //p' | sed -n '1p' | tr '+' ' ')"
+
+                        if [ -z "$first_fpr" ] && [ -n "$enc_fpr" ]; then
+                                first_fpr="$enc_fpr"
+                                first_reader="$reader_name"
+                                first_serial="$serial"
+                        fi
+
+                        if fpr_matches_targets "$enc_fpr" "$target_ids"; then
+                                gpg-connect-agent --homedir "$GNUPGHOME" \
+                                        "SCD SWITCHCARD $serial" \
+                                        "SCD SWITCHAPP openpgp" \
+                                        "LEARN --force" /bye >/dev/null 2>&1 || true
+                                SELECTED_KEY_ID="$enc_fpr"
+                                SELECTED_READER="$reader_name"
+                                return 0
+                        fi
+                done
+
+                # If target_ids were specified and cards are visible, none of the
+                # currently detected cards hold the matching encryption key yet; return 1
+                # so the wait loop keeps polling (e.g. second card reader still enumerating).
+                if [ -n "$target_ids" ] && [ -n "$card_serials" ]; then
+                        return 1
+                fi
+
+                if [ -z "$target_ids" ] && [ -n "$first_fpr" ]; then
+                        if [ -n "$first_serial" ]; then
+                                gpg-connect-agent --homedir "$GNUPGHOME" \
+                                        "SCD SWITCHCARD $first_serial" \
+                                        "SCD SWITCHAPP openpgp" \
+                                        "LEARN --force" /bye >/dev/null 2>&1 || true
+                        fi
+                        SELECTED_KEY_ID="$first_fpr"
+                        SELECTED_READER="$first_reader"
+                        return 0
+                fi
+        fi
+
+        # Fallback to classic single-card gpg --card-status
+        card_status="$(gpg --homedir "$GNUPGHOME" --with-colons --card-status 2>/dev/null)" || return 1
+        [ -n "$card_status" ] || return 1
+
+        enc_fpr="$(printf '%s\n' "$card_status" | awk -F: '$1 == "fpr" { if ($3 != "") print toupper($3); else print toupper($2); exit }')"
+        reader_name="$(printf '%s\n' "$card_status" | awk -F: '$1 == "Reader" { print $2; exit }')"
+
+        if fpr_matches_targets "$enc_fpr" "$target_ids"; then
+                SELECTED_KEY_ID="$enc_fpr"
+                SELECTED_READER="$reader_name"
+                return 0
+        fi
+
+        return 1
+}
+
 decrypt_gpg()
 {
         export GNUPGHOME="$(dirname "$1")"
@@ -188,17 +295,21 @@ decrypt_gpg()
                 gpg-agent --daemon --homedir "$GNUPGHOME" --pid-file "$RUN_DIR/gpg-agent.pid" >/dev/null 2>&1
         fi
 
+        TARGET_ENC_IDS="$(get_target_enc_keyids "$1")"
+        SELECTED_KEY_ID=""
+        SELECTED_READER=""
+
         restart_counter=1
         failed=
 
-        while [ "$restart_counter" -le 6 ] && ! gpg -q --no-tty --homedir "$GNUPGHOME" --card-status >/dev/null 2>&1
+        while [ "$restart_counter" -le 6 ] && ! select_matching_smartcard "$TARGET_ENC_IDS"
         do
                 counter=1
-                while [ "$counter" -le 20 ] && ! gpg -q --no-tty  --homedir "$GNUPGHOME" --card-status >/dev/null 2>&1
+                while [ "$counter" -le 20 ] && ! select_matching_smartcard "$TARGET_ENC_IDS"
                 do
                         show_message "Smartcard not up yet, waiting ..." >&2
                         sleep .5
-                        if gpg --homedir "$GNUPGHOME" --card-status >/dev/null 2>&1
+                        if select_matching_smartcard "$TARGET_ENC_IDS"
                         then
                                 break 2
                         fi
@@ -217,6 +328,7 @@ decrypt_gpg()
 
                 kill_by_name gpg-agent
                 kill_by_name gpg
+                kill_by_name scdaemon
                 gpg-agent --daemon --homedir "$GNUPGHOME" --pid-file "$RUN_DIR/gpg-agent.pid" >/dev/null 2>&1
                 restart_counter=$((restart_counter + 1))
         done
@@ -227,9 +339,12 @@ decrypt_gpg()
                 sleep 5
         fi
 
-        KEY_ID="$(gpg --homedir "$GNUPGHOME" --with-colons --card-status | awk -F: '$1 == "fpr" { print $2; exit }')"
+        KEY_ID="$SELECTED_KEY_ID"
+        if [ -z "$KEY_ID" ]; then
+                KEY_ID="$(gpg --homedir "$GNUPGHOME" --with-colons --card-status 2>/dev/null | awk -F: '$1 == "fpr" { if ($3 != "") print $3; else print $2; exit }')"
+        fi
 
-        if is_pinpad_reader
+        if is_pinpad_reader "$SELECTED_READER"
         then
                 show_message "Please use the pinpad of your cardreader for PIN entry to unlock LUKS partition." >&2
                 sleep 2
