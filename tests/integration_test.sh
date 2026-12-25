@@ -19,6 +19,7 @@ DECRYPT_SCRIPT="$ROOT_DIR/system-root/lib/cryptsetup/scripts/decrypt_gnupg_sc"
 TOP_SCRIPT="$ROOT_DIR/usr/share/initramfs-tools/scripts/local-top/cryptgnupg_sc"
 BOTTOM_SCRIPT="$ROOT_DIR/usr/share/initramfs-tools/scripts/local-bottom/cryptgnupg_sc"
 HOOK_SCRIPT="$ROOT_DIR/usr/share/initramfs-tools/hooks/cryptgnupg_sc"
+MODE_SCRIPT="$ROOT_DIR/sbin/cryptsetup-unlock-mode"
 
 run_suite_with_shell() {
         SUITE_NAME="$1"
@@ -60,12 +61,14 @@ run_suite_with_shell() {
         rm -f "$MOCK_BIN/sleep" "$MOCK_BIN/gpg" "$MOCK_BIN/gpg-connect-agent" "$MOCK_BIN/pcscd" "$MOCK_BIN/gpg-agent" "$MOCK_BIN/plymouth" "$MOCK_BIN/askpass"
         cat <<EOF > "$MOCK_BIN/sleep"
 #!$MOCK_SH
-if [ "\$1" = "100" ]; then
-        exec "$REAL_SLEEP" 100
-fi
+case "\$1" in
+        100|0.2) exec "$REAL_SLEEP" "\$1" ;;
+esac
 exit 0
 EOF
         chmod +x "$MOCK_BIN/sleep"
+
+        ln -sf "$(command -v setsid)" "$MOCK_BIN/setsid"
 
         # Mock gpg
         cat <<EOF > "$MOCK_BIN/gpg"
@@ -81,6 +84,10 @@ case "\$*" in
                 exit 0
                 ;;
         *--card-status*)
+                if [ -f "$SANDBOX/hold_smartcard" ]; then
+                        echo "\$\$" > "$SANDBOX/run/card_probe.pid"
+                        exec "$REAL_SLEEP" 100
+                fi
                 if [ -f "$SANDBOX/gpg_card_status_fail" ]; then
                         exit 1
                 fi
@@ -158,6 +165,18 @@ exit 0
 EOF
         chmod +x "$MOCK_BIN/gpg-connect-agent"
 
+        # Daemon cleanup must never match processes outside this fixture.
+        rm -f "$MOCK_BIN/pidof"
+        cat <<EOF > "$MOCK_BIN/pidof"
+#!$MOCK_SH
+[ "\$1" = pcscd ] || exit 1
+[ -r "$SANDBOX/run/mock-pcscd.pid" ] || exit 1
+read -r pid < "$SANDBOX/run/mock-pcscd.pid"
+kill -0 "\$pid" 2>/dev/null || exit 1
+printf '%s\n' "\$pid"
+EOF
+        chmod +x "$MOCK_BIN/pidof"
+
         # Mock pcscd (records args so --disable-polkit can be verified; keeps argv via shell process)
         cat <<EOF > "$MOCK_BIN/pcscd"
 #!$MOCK_SH
@@ -166,6 +185,7 @@ if [ "\$1" = "--help" ]; then
         exit 0
 fi
 printf '%s\n' "\$*" > "$SANDBOX/run/pcscd.args"
+printf '%s\n' "\$\$" > "$SANDBOX/run/mock-pcscd.pid"
 "$REAL_SLEEP" 100
 EOF
         chmod +x "$MOCK_BIN/pcscd"
@@ -204,7 +224,10 @@ EOF
         # Mock askpass
         cat <<EOF > "$MOCK_BIN/askpass"
 #!$MOCK_SH
-echo "mock_pin"
+case "\$1" in
+        "Please unlock disk "*) printf '%s' "password-for-\$CRYPTTAB_NAME" ;;
+        *) printf '%s' mock_pin ;;
+esac
 EOF
         chmod +x "$MOCK_BIN/askpass"
 
@@ -318,6 +341,44 @@ EOF
         }
         rm -f "$SANDBOX/multicard_mode"
 
+        # Test 5: An in-flight card probe is cancelled and later disks use
+        # their LUKS passphrase immediately instead of repeating card detection.
+        echo "[$SUITE_NAME] Test 5: switch to LUKS passphrases during a blocked card probe..."
+        touch "$SANDBOX/hold_smartcard"
+        PATH="$TEST_PATH" CRYPTTAB_NAME=ubuntu_crypt $RUN_SHELL "$DECRYPT_SCRIPT" "$SANDBOX/key.gpg" > "$SANDBOX/first.out" &
+        UNLOCK_PID=$!
+        tries=0
+        while [ ! -s "$SANDBOX/run/card_probe.pid" ] && [ "$tries" -lt 50 ]; do
+                "$REAL_SLEEP" 0.1
+                tries=$((tries + 1))
+        done
+        [ -s "$SANDBOX/run/card_probe.pid" ] || { cleanup_sandbox; fail "[$SUITE_NAME] card probe never started"; }
+        PATH="$TEST_PATH" $RUN_SHELL "$MODE_SCRIPT" password
+        tries=0
+        while kill -0 "$UNLOCK_PID" 2>/dev/null && [ "$tries" -lt 30 ]; do
+                "$REAL_SLEEP" 0.1
+                tries=$((tries + 1))
+        done
+        if kill -0 "$UNLOCK_PID" 2>/dev/null; then
+                kill "$UNLOCK_PID" 2>/dev/null || true
+                cleanup_sandbox
+                fail "[$SUITE_NAME] unlock stayed blocked on the card probe"
+        fi
+        wait "$UNLOCK_PID" || { cleanup_sandbox; fail "[$SUITE_NAME] switched unlock failed"; }
+        [ "$(cat "$SANDBOX/first.out")" = password-for-ubuntu_crypt ] || { cleanup_sandbox; fail "[$SUITE_NAME] wrong first disk password"; }
+        rm "$SANDBOX/run/card_probe.pid"
+        for disk in md0_crypt home_crypt; do
+                OUT="$(PATH="$TEST_PATH" CRYPTTAB_NAME="$disk" $RUN_SHELL "$DECRYPT_SCRIPT" "$SANDBOX/key.gpg")" ||
+                        { cleanup_sandbox; fail "[$SUITE_NAME] password unlock failed for $disk"; }
+                [ "$OUT" = "password-for-$disk" ] || { cleanup_sandbox; fail "[$SUITE_NAME] wrong password for $disk"; }
+        done
+        [ ! -e "$SANDBOX/run/card_probe.pid" ] || { cleanup_sandbox; fail "[$SUITE_NAME] password mode probed a card"; }
+        rm "$SANDBOX/hold_smartcard"
+        PATH="$TEST_PATH" $RUN_SHELL "$MODE_SCRIPT" smartcard
+        OUT="$(PATH="$TEST_PATH" $RUN_SHELL "$DECRYPT_SCRIPT" "$SANDBOX/key.gpg")" ||
+                { cleanup_sandbox; fail "[$SUITE_NAME] could not restore smartcard mode"; }
+        [ "$OUT" = decrypted_key_data ] || { cleanup_sandbox; fail "[$SUITE_NAME] wrong output after restoring smartcard mode"; }
+
         cleanup_sandbox
         echo "[$SUITE_NAME] Passed!"
 }
@@ -388,6 +449,7 @@ apt-get install -y -qq busybox-initramfs busybox-static dash klibc-utils procps 
         fi
 }
 
+UBUNTU_BUSYBOX_BIN=${UBUNTU_BUSYBOX_BIN:-/usr/lib/initramfs-tools/bin/busybox}
 LOCAL_ONLY=0
 if [ "${1:-}" = "--local-only" ]; then
         LOCAL_ONLY=1
@@ -398,8 +460,8 @@ run_hook_disable_cryptopensc_test
 RAN_ANY=0
 
 # 1. Ubuntu busybox-initramfs (strictly restricted to its compiled-in applets!)
-if [ -x /usr/lib/initramfs-tools/bin/busybox ]; then
-        run_suite_with_shell "ubuntu-busybox-initramfs" "/usr/lib/initramfs-tools/bin/busybox sh" "/usr/lib/initramfs-tools/bin/busybox"
+if [ -x "$UBUNTU_BUSYBOX_BIN" ]; then
+        run_suite_with_shell "ubuntu-busybox-initramfs" "$UBUNTU_BUSYBOX_BIN sh" "$UBUNTU_BUSYBOX_BIN"
         RAN_ANY=1
 fi
 
@@ -433,7 +495,7 @@ if [ "$RAN_ANY" -eq 0 ]; then
 fi
 
 # 6. If Ubuntu busybox-initramfs is not installed locally and not running inside container, test it via Docker
-if [ "$LOCAL_ONLY" -eq 0 ] && [ ! -x /usr/lib/initramfs-tools/bin/busybox ]; then
+if [ "$LOCAL_ONLY" -eq 0 ] && [ ! -x "$UBUNTU_BUSYBOX_BIN" ]; then
         if command -v docker >/dev/null 2>&1; then
                 run_ubuntu_docker_tests || fail "Ubuntu Docker integration test failed"
         else

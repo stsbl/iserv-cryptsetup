@@ -1,5 +1,6 @@
 lib/cryptsetup							usr/lib/iserv
 perl5/Stsbl/IServ/Cryptsetup.pm					usr/share/perl5/Stsbl/IServ
+sbin/cryptsetup-unlock-mode				usr/sbin
 sbin/gencrypttab						usr/sbin
 system-root/lib/cryptsetup					lib/
 H:usr/share/initramfs-tools            				usr/share

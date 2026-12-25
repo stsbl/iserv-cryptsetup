@@ -78,7 +78,9 @@ fi
 
 # Install gnupg software
 install_executable /usr/bin/gpg
-install_executable /usr/bin/gpg
+copy_exec /usr/bin/setsid
+copy_exec /usr/sbin/cryptsetup-unlock-mode
+copy_exec /usr/bin/socat
 install_executable /usr/bin/gpg-agent
 
 # install dirname

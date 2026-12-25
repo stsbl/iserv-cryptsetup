@@ -6,6 +6,8 @@ stsbl-iserv-cryptsetup (26.12.23.1) UNRELEASED; urgency=medium
   * Automatically select and learn the smartcard matching the encrypted
     key file's ENC_TO recipient when multiple smartcards/readers are
     connected
+  * Allow switching from smartcard to LUKS passphrase unlock during boot,
+    and support unlocking through an SSH-forwarded GnuPG agent
 
  -- Felix Jacobi <Felix@jacobi-hamburg.net>  Wed, 23 Dec 2026 16:55:00 +0100
 

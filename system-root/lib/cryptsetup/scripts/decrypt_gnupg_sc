@@ -42,7 +42,7 @@ askpass()
         else
                 echo -n "$1" >&2
                 read -r response
-                echo "$response"
+                printf '%s' "$response"
         fi
 }
 
@@ -100,29 +100,32 @@ pcscd_needs_restart()
         return 1
 }
 
-export PCSCLITE_NO_POLKIT=1
+start_pcscd()
+{
+        export PCSCLITE_NO_POLKIT=1
 
-if pcscd_needs_restart; then
-        kill_by_name gpg-agent
-        kill_by_name pcscd
-        kill_by_name scdaemon
-        rm -rf "$RUN_DIR/pcscd"
-        mkdir -p -m0755 "$RUN_DIR/pcscd"
+        if pcscd_needs_restart; then
+                kill_by_name gpg-agent
+                kill_by_name pcscd
+                kill_by_name scdaemon
+                rm -rf "$RUN_DIR/pcscd"
+                mkdir -p -m0755 "$RUN_DIR/pcscd"
 
-        show_message "Initializing Smartcard daemon ..." >&2
-        {
-             if pcscd --help 2>&1 | grep -q -- '^  --disable-polkit'
-             then
-                       pcscd --disable-polkit --foreground >/dev/null 2>&1 &
-             else
-                       pcscd --foreground >/dev/null 2>&1 &
-             fi
-             echo $! > "$RUN_DIR/pcscd.pid"
-        } >&2
+                show_message "Initializing Smartcard daemon ..." >&2
+                {
+                     if pcscd --help 2>&1 | grep -q -- '^  --disable-polkit'
+                     then
+                               pcscd --disable-polkit --foreground >/dev/null 2>&1 &
+                     else
+                               pcscd --foreground >/dev/null 2>&1 &
+                     fi
+                     echo $! > "$RUN_DIR/pcscd.pid"
+                } >&2
 
-        sleep 10
-        show_message "Smartcard daemon initialized" >&2
-fi
+                sleep 10
+                show_message "Smartcard daemon initialized" >&2
+        fi
+}
 
 is_pinpad_reader()
 {
@@ -384,9 +387,58 @@ decrypt_gpg()
         fi
 }
 
-if ! command -v gpg >/dev/null; then
-        show_message "$0: gpg is not available" >&2
-        exit 1
+decrypt_with_agent()
+{
+        key_file="$1"
+        agent_home="$2"
+        forwarded_socket="$RUN_DIR/user/0/S.cryptgnupg-agent"
+
+        if [ ! -S "$forwarded_socket" ]; then
+                show_message "Forwarded GnuPG agent socket is unavailable: $forwarded_socket" >&2
+                return 1
+        fi
+
+        mkdir -m 700 "$agent_home" || return 1
+        agent_socket=$(gpgconf --homedir "$agent_home" --list-dirs agent-socket) || return 1
+        ln -s "$forwarded_socket" "$agent_socket" || return 1
+        gpg --no-options --no-autostart --batch --homedir "$agent_home" \
+                --no-default-keyring --keyring "$(dirname "$key_file")/pubring.kbx" \
+                --decrypt "$key_file"
+}
+
+if [ "$1" = "--worker" ]; then
+        case "$2" in
+                password)
+                        askpass "Please unlock disk ${CRYPTTAB_NAME:-$3}: "
+                        exit $?
+                        ;;
+                agent)
+                        decrypt_with_agent "$3" "$4"
+                        exit $?
+                        ;;
+                smartcard)
+                        if ! command -v gpg >/dev/null; then
+                                show_message "$0: gpg is not available" >&2
+                                exit 1
+                        fi
+                        start_pcscd
+                        decrypt_gpg "$3"
+                        rc=$?
+                        if [ "$rc" -ne 0 ]; then
+                                if [ -f "$RUN_DIR/gpg-agent.pid" ]; then
+                                        kill_process "$(cat "$RUN_DIR/gpg-agent.pid")"
+                                        rm -f "$RUN_DIR/gpg-agent.pid"
+                                fi
+                                if [ -f "$RUN_DIR/pcscd.pid" ]; then
+                                        kill_process "$(cat "$RUN_DIR/pcscd.pid")"
+                                        rm -f "$RUN_DIR/pcscd.pid"
+                                fi
+                                kill_by_name scdaemon
+                        fi
+                        exit "$rc"
+                        ;;
+        esac
+        exit 2
 fi
 
 if [ -z "$1" ]; then
@@ -394,17 +446,70 @@ if [ -z "$1" ]; then
         exit 1
 fi
 
-decrypt_gpg "$1"
-rc=$?
-if [ $rc -ne 0 ]; then
-        if [ -f "$RUN_DIR/gpg-agent.pid" ]; then
-                kill_process "$(cat "$RUN_DIR/gpg-agent.pid")"
-                rm -f "$RUN_DIR/gpg-agent.pid"
+read_mode()
+{
+        mode=smartcard
+        if [ -r "$RUN_DIR/cryptgnupg-unlock-mode" ]; then
+                read -r mode < "$RUN_DIR/cryptgnupg-unlock-mode"
         fi
-        if [ -f "$RUN_DIR/pcscd.pid" ]; then
-                kill_process "$(cat "$RUN_DIR/pcscd.pid")"
-                rm -f "$RUN_DIR/pcscd.pid"
+        case "$mode" in
+                smartcard|password|agent) ;;
+                *) mode=smartcard ;;
+        esac
+}
+
+stop_worker()
+{
+        if [ -n "$worker" ]; then
+                # A session isolates the GPG process and any pending PIN prompt.
+                # Also signal the child directly in case setsid has not run yet.
+                kill -KILL "-$worker" 2>/dev/null || kill -KILL "$worker" 2>/dev/null || :
+                wait "$worker" 2>/dev/null || :
+                worker=
         fi
-        kill_by_name scdaemon
-fi
-exit $rc
+}
+
+umask 077
+work=$(mktemp -d "$RUN_DIR/cryptgnupg-unlock.XXXXXX") || exit 1
+worker=
+trap 'stop_worker; rm -rf "$work"' 0
+trap 'exit 1' HUP INT TERM
+exec 5<&0
+
+while :; do
+        read_mode
+        active_mode="$mode"
+
+        # Buffer key bytes in an unlinked file in tmpfs. A cancelled attempt
+        # cannot pass a partial key to cryptsetup or leave a named key file.
+        : > "$work/key" || exit 1
+        exec 3>"$work/key" 4<"$work/key"
+        rm -f "$work/key" || exit 1
+
+        setsid sh "$0" --worker "$active_mode" "$1" "$work/gnupg" \
+                <&5 >&3 3>&- 4<&- 5<&- &
+        worker=$!
+        while kill -0 "$worker" 2>/dev/null; do
+                read_mode
+                if [ "$mode" != "$active_mode" ]; then
+                        stop_worker
+                        break
+                fi
+                sleep 0.2
+        done
+
+        if [ -n "$worker" ]; then
+                wait "$worker"
+                rc=$?
+                worker=
+                read_mode
+                if [ "$mode" = "$active_mode" ]; then
+                        [ "$rc" -eq 0 ] || exit "$rc"
+                        cat <&4
+                        exit $?
+                fi
+        fi
+
+        exec 3>&- 4<&-
+        rm -rf "$work/gnupg"
+done
